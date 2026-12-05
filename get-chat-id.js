@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import TelegramBot from 'node-telegram-bot-api';
+import { botApiConfig, localBotRequest, redactSecrets } from './lib/bot-api-config.js';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -17,11 +18,15 @@ if (!token) {
   process.exit(1);
 }
 
-const bot = new TelegramBot(token, { polling: true });
+const config = botApiConfig();
+const bot = new TelegramBot(token, { polling: true, baseApiUrl: config.baseApiUrl,
+  request: config.mode === 'local' ? localBotRequest(config.port) : config.request });
 
 console.log('🤖 Bot started. Send any message to the bot to get your chat_id...');
 
-bot.on('message', (msg) => {
+bot.on('polling_error', (error) => { console.error(redactSecrets(error.message)); });
+
+bot.on('message', async (msg) => {
   const chatId = msg.chat.id;
   const username = msg.from.username || msg.from.first_name;
 
@@ -30,7 +35,8 @@ bot.on('message', (msg) => {
   console.log(`\nAdd this to your .env file:`);
   console.log(`TELEGRAM_OWNER_CHAT_ID=${chatId}`);
 
-  bot.sendMessage(chatId, '✅ Chat ID detected! Check your terminal.');
+  await bot.sendMessage(chatId, '✅ Chat ID detected! Check your terminal.');
+  await bot.stopPolling();
 
   process.exit(0);
 });
