@@ -44,6 +44,25 @@ process without changing the notifier's `.env` or later notifications.
 Use the canonical `TELEGRAM_OWNER_CHAT_ID` for this override:
 `TELEGRAM_CHAT_ID` is only a fallback and does not replace a configured owner ID.
 
+## Large original videos
+
+Follow [LOCAL-BOT-API.md](LOCAL-BOT-API.md) for credentials, native installation, loopback-only
+service management, migration and download verification. The default remains the cloud API.
+On macOS with Command Line Tools and Node dependencies installed:
+
+```bash
+brew install cmake openssl@3
+npm run bot-api:install
+# Fill TELEGRAM_API_ID and TELEGRAM_API_HASH in .env, keeping mode=cloud for migration.
+npm run bot-api -- service-install
+npm run bot-api -- migrate
+npm run bot-api -- check
+notify-telegram -f ./film.mp4 "Original"
+```
+
+Migration logs the bot out of the cloud API, which prohibits cloud login for 10 minutes.
+The server listens only on `127.0.0.1:18082` and uploads the file to Telegram.
+
 ## Usage
 
 ```bash
@@ -66,6 +85,12 @@ notify-telegram --target channel --edit 12345 "Release is ready"
 # Send a screenshot with a caption
 notify-telegram --target channel --photo ./screen.png "Verified result"
 
+# Send an original file as a document
+notify-telegram -d -f ./film.mp4 "Original"
+
+# Send a single album
+notify-telegram --target channel -g a.mp4 b.mp4 -c "Which one?"
+
 # Pin the channel introduction
 notify-telegram --target channel --pin 12345
 
@@ -82,12 +107,16 @@ Run `notify-telegram --help` for a concise usage summary. The supported options 
 - `--preview` or `--dry-run` prepares and displays the operation without creating a Telegram client;
 - `-m, --markdown` enables formatting for content that fits one Telegram message;
 - `-e, --edit`, `-f, --file`, `-p, --photo`, `-V, --video`, `-v, --voice`, and `-a, --audio` select the supported operation;
+- `-d, --document` sends the original file as a document.
+- `-g, --group` sends 2–10 files with an optional `-c, --caption`. Albums can contain photos and videos together, or documents only. Each file must fit the upload limit.
 - `--pin` pins a known message in the explicitly selected destination;
 - `--bot-identity` is an exclusive command that returns the configured bot's public username;
 - `--` ends option parsing, allowing text that starts with a hyphen.
 - `-h, --help` prints the concise usage summary.
 
-A video is sent with its width, height, duration and a JPEG preview, so Telegram shows the real frame and length before the file is downloaded. The notifier measures the file with `ffprobe`, cuts the preview with `ffmpeg` (at most 320 px on the longer side, taken at the third second or the middle of a shorter clip) and deletes the preview after sending. Without `ffprobe` or `ffmpeg` on `PATH` the video is still sent, but Telegram then shows a square placeholder until the file is downloaded.
+Cloud mode transcodes oversized videos to fit using bundled FFmpeg. Local mode keeps original MP4 and M4V files up to 2000 MB. Other video containers are converted to MP4.
+
+A video is sent with its width, height, duration and a JPEG preview, so Telegram shows the real frame and length before the file is downloaded. The notifier measures the file with `ffprobe`, cuts the preview with `ffmpeg` (at most 320 px on the longer side, taken at the third second or the middle of a shorter clip) and deletes the preview after sending. If `ffprobe` is missing, the bundled FFmpeg reads frame size and duration. If preview generation fails, the video is still sent.
 
 ## How it works
 
@@ -113,5 +142,6 @@ node notify-telegram.js --help
 ## Uninstall
 
 ```bash
+npm run bot-api -- service-uninstall  # if installed
 npm unlink -g telegram-notifier
 ```

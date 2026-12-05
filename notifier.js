@@ -1,5 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import dns from 'node:dns';
+import { botApiConfig, localBotRequest } from './lib/bot-api-config.js';
+import { playableVideo, probeVideo as probeBundledVideo } from './lib/playable-video.js';
+export { playableVideo };
 import os from 'node:os';
 import path from 'node:path';
 import TelegramBot from 'node-telegram-bot-api';
@@ -158,15 +162,30 @@ function requireToken(env) {
   return env.TELEGRAM_BOT_TOKEN;
 }
 
+function makeBot(token, config) {
+  const { baseApiUrl, request } = config;
+  if (config.mode === 'local') return new TelegramBot(token, { baseApiUrl, request: localBotRequest(config.port) });
+  if (request.family) return new TelegramBot(token, { baseApiUrl, request });
+  // Cloud IPv4 can hang. Prefer IPv6 and allow time for large multipart uploads.
+  const agentOptions = {
+    autoSelectFamilyAttemptTimeout: 15000,
+    lookup(hostname, options, callback) {
+      dns.lookup(hostname, { ...options, order: 'ipv6first' }, callback);
+    }
+  };
+  return new TelegramBot(token, { baseApiUrl, request: { agentOptions } });
+}
+
 export function createClient(
   target = 'owner',
   env = process.env,
-  botFactory = token => new TelegramBot(token)
+  botFactory = makeBot
 ) {
   const destination = resolveTarget(target, env);
+  const config = botApiConfig(env);
   return {
-    ...destination,
-    bot: botFactory(requireToken(env))
+    ...destination, config,
+    bot: botFactory(requireToken(env), config)
   };
 }
 
@@ -185,6 +204,8 @@ export function parseArgs(args) {
     mediaType: null, filePath: null, positional: []
   };
   let targetSeen = false;
+  let document = false;
+  let groupCaption;
 
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
@@ -210,6 +231,18 @@ export function parseArgs(args) {
       if (parsed[key]) throw new NotifierError('duplicate_option', `${argument} указана несколько раз.`);
       parsed[key] = Number(raw);
       index += 1;
+    } else if (argument === '-g' || argument === '--group') {
+      if (parsed.group) throw new NotifierError('duplicate_option', 'Альбом указан несколько раз.');
+      parsed.group = [];
+      while (index + 1 < args.length && !args[index + 1].startsWith('-')) {
+        parsed.group.push(args[++index]);
+      }
+    } else if (argument === '-c' || argument === '--caption') {
+      if (groupCaption !== undefined) throw new NotifierError('duplicate_option', 'Подпись указана несколько раз.');
+      groupCaption = takeValue(args, index, argument);
+      index += 1;
+    } else if (argument === '-d' || argument === '--document') {
+      document = true;
     } else if (MEDIA_OPTIONS.has(argument)) {
       if (parsed.filePath) throw new NotifierError('multiple_media', 'Можно выбрать только один файл.');
       parsed.mediaType = MEDIA_OPTIONS.get(argument);
@@ -220,8 +253,18 @@ export function parseArgs(args) {
     } else parsed.positional.push(argument);
   }
 
+  if (document) {
+    if (parsed.mediaType && parsed.mediaType !== 'auto') throw new NotifierError('operation_conflict', 'Для документа выберите один тип файла.');
+    parsed.mediaType = 'document';
+    parsed.filePath ??= parsed.positional.shift();
+    if (!parsed.filePath) throw new NotifierError('missing_option_value', 'Для документа требуется путь.');
+  }
+  if (groupCaption !== undefined) {
+    if (!parsed.group || parsed.positional.length) throw new NotifierError('caption_conflict', 'Укажите одну подпись к альбому.');
+    parsed.positional.push(groupCaption);
+  }
   const operationCount = Number(Boolean(parsed.editMessageId))
-    + Number(Boolean(parsed.pinMessageId)) + Number(Boolean(parsed.filePath));
+    + Number(Boolean(parsed.pinMessageId)) + Number(Boolean(parsed.filePath)) + Number(Boolean(parsed.group));
   if (operationCount > 1) {
     throw new NotifierError('operation_conflict', 'Edit, pin и media нельзя объединять.');
   }
@@ -248,25 +291,43 @@ function inferMediaType(filePath, requested) {
   if (requested !== 'auto') return requested;
   const extension = path.extname(filePath).toLowerCase();
   if (['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(extension)) return 'photo';
-  if (['.mp4', '.webm', '.mov', '.avi', '.mkv'].includes(extension)) return 'video';
+  if (['.mp4', '.m4v', '.webm', '.mov', '.avi', '.mkv'].includes(extension)) return 'video';
   if (['.ogg', '.oga'].includes(extension)) return 'voice';
   if (['.mp3', '.wav', '.m4a', '.flac'].includes(extension)) return 'audio';
   return 'document';
 }
 
-export function prepareOperation(parsed) {
+function prepareFile(filePath, requested, config, group = false) {
+  let stats;
+  try { stats = fs.statSync(filePath); } catch { /* report a safe local error */ }
+  if (!stats?.isFile()) throw new NotifierError('file_not_readable', 'Указанный файл недоступен.');
+  let mediaType = inferMediaType(filePath, requested);
+  if (group && !['photo', 'video'].includes(mediaType)) mediaType = 'document';
+  if (stats.size > config.uploadLimit && (config.mode === 'local' || mediaType !== 'video')) {
+    throw new NotifierError('file_too_large', config.mode === 'local'
+      ? 'Файл превышает лимит локального Bot API (2000 МБ).'
+      : 'Файл превышает лимит облачного API. Используйте локальный Bot API.');
+  }
+  return { filePath, fileName: path.basename(filePath), mediaType };
+}
+
+export function prepareOperation(parsed, config = botApiConfig()) {
   if (parsed.pinMessageId) return { kind: 'pin', messageId: parsed.pinMessageId };
   const text = normalizeMessageText(parsed.positional.join(' '));
-  if (parsed.filePath) {
-    let stats;
-    try { stats = fs.statSync(parsed.filePath); } catch { /* converted to a safe error below */ }
-    if (!stats?.isFile()) throw new NotifierError('file_not_readable', 'Указанный файл недоступен.');
+  if (parsed.filePath || parsed.group) {
     if (preparedTextLength(text, parsed.markdown) > MAX_CAPTION_LENGTH) {
       throw new NotifierError('caption_too_long', 'Подпись превышает лимит Telegram.');
     }
+    if (parsed.group) {
+      if (parsed.group.length < 2 || parsed.group.length > 10) throw new NotifierError('group_size', 'Альбом содержит от 2 до 10 файлов.');
+      const files = parsed.group.map(file => prepareFile(file, 'auto', config, true));
+      if (files.some(f => f.mediaType === 'document') && files.some(f => f.mediaType !== 'document')) {
+        throw new NotifierError('group_type', 'Документы нельзя смешивать с фото или видео в альбоме.');
+      }
+      return { kind: 'group', files, caption: text, markdown: parsed.markdown };
+    }
     return {
-      kind: 'media', mediaType: inferMediaType(parsed.filePath, parsed.mediaType),
-      filePath: parsed.filePath, fileName: path.basename(parsed.filePath),
+      kind: 'media', ...prepareFile(parsed.filePath, parsed.mediaType, config),
       caption: text, markdown: parsed.markdown
     };
   }
@@ -296,6 +357,9 @@ export function previewOperation(target, prepared) {
     ...(prepared.kind === 'text' ? { parts: prepared.parts } : {}),
     ...(prepared.kind === 'edit' ? { messageId: prepared.messageId, text: prepared.text } : {}),
     ...(prepared.kind === 'pin' ? { messageId: prepared.messageId } : {}),
+    ...(prepared.kind === 'group' ? {
+      files: prepared.files.map(({ fileName, mediaType }) => ({ fileName, mediaType })), caption: prepared.caption
+    } : {}),
     ...(prepared.kind === 'media' ? {
       mediaType: prepared.mediaType, fileName: prepared.fileName, caption: prepared.caption
     } : {}),
@@ -343,11 +407,16 @@ function runTool(command, args) {
 
 export const defaultMediaTools = {
   probeVideo(filePath, run = runTool) {
-    const report = JSON.parse(run('ffprobe', [
+    let report;
+    try { report = JSON.parse(run('ffprobe', [
       '-v', 'error', '-select_streams', 'v:0',
       '-show_entries', 'stream=width,height:stream_side_data=rotation:format=duration',
       '-of', 'json', filePath
-    ]));
+    ])); } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      const info = probeBundledVideo(filePath);
+      return { ...info, duration: Math.round(info.duration) };
+    }
     const stream = report.streams?.[0] || {};
     let width = Number(stream.width);
     let height = Number(stream.height);
@@ -385,7 +454,7 @@ export function prepareVideoOptions(filePath, tools = defaultMediaTools) {
   return { options, cleanup };
 }
 
-export async function executeOperation(prepared, client, mediaTools = defaultMediaTools) {
+export async function executeOperation(prepared, client, mediaTools = defaultMediaTools, reportBytes = () => {}) {
   const { bot, chatId } = client;
   if (prepared.kind === 'text') {
     const ids = [];
@@ -402,20 +471,67 @@ export async function executeOperation(prepared, client, mediaTools = defaultMed
     await bot.pinChatMessage(chatId, prepared.messageId, { disable_notification: true });
     return [prepared.messageId];
   }
-  const method = `send${prepared.mediaType[0].toUpperCase()}${prepared.mediaType.slice(1)}`;
-  const video = prepared.mediaType === 'video'
-    ? prepareVideoOptions(prepared.filePath, mediaTools)
-    : { options: {}, cleanup() {} };
-  const options = {
-    caption: prepared.caption,
-    ...buildTextOptions(prepared.markdown),
-    ...(prepared.mediaType === 'video' ? { supports_streaming: true, ...video.options } : {})
-  };
-  try {
-    return [getMessageId(await bot[method](chatId, prepared.filePath, options))];
-  } finally {
-    video.cleanup();
+  if (prepared.kind === 'group') {
+    const temporaryFiles = [];
+    try {
+      const media = prepared.files.map(({ filePath, mediaType }, index) => {
+        const item = { type: mediaType, media: filePath };
+        if (mediaType === 'video') {
+          const clip = prepareClip(filePath, client.config);
+          if (clip.temp) {
+            temporaryFiles.push(clip.file);
+            item.fileOptions = clip.fileOptions;
+          }
+          item.media = clip.file;
+          item.supports_streaming = true;
+        }
+        if (index === 0) Object.assign(item, { caption: prepared.caption }, buildTextOptions(prepared.markdown));
+        return item;
+      });
+      const messages = await bot.sendMediaGroup(chatId, media);
+      if (!Array.isArray(messages) || messages.length !== media.length) {
+        throw new NotifierError('invalid_response', 'Telegram не вернул все сообщения альбома.');
+      }
+      return messages.map(message => getMessageId(message));
+    } finally {
+      for (const file of temporaryFiles) fs.rmSync(file, { force: true });
+    }
   }
+  const receipt = await deliverFile(prepared, client, mediaTools);
+  const messageId = getMessageId(receipt);
+  const bytes = receipt[prepared.mediaType]?.file_size;
+  if (Number.isSafeInteger(bytes)) reportBytes(bytes);
+  return [messageId];
+}
+
+function prepareClip(filePath, config) {
+  try {
+    const clip = playableVideo(filePath, undefined, config);
+    if (clip.temp) clip.fileOptions = { filename: path.parse(filePath).name + '.mp4', contentType: 'video/mp4' };
+    return clip;
+  }
+  catch { throw new NotifierError('video_conversion_failed', 'Не удалось подготовить видео к загрузке.'); }
+}
+
+async function deliverFile(prepared, { bot, chatId, config }, mediaTools) {
+  const method = `send${prepared.mediaType[0].toUpperCase()}${prepared.mediaType.slice(1)}`;
+  const options = { caption: prepared.caption, ...buildTextOptions(prepared.markdown) };
+  if (prepared.mediaType !== 'video') return bot[method](chatId, prepared.filePath, options);
+  const clip = prepareClip(prepared.filePath, config);
+  try {
+    const video = prepareVideoOptions(clip.file, mediaTools);
+    try {
+      return await bot.sendVideo(chatId, clip.file, { ...options, supports_streaming: true, ...video.options }, clip.fileOptions);
+    } finally { video.cleanup(); }
+  } finally { if (clip.temp) fs.rmSync(clip.file, { force: true }); }
+}
+
+export async function sendFile(filePath, options = {}) {
+  const client = createClient(options.target || 'owner', options.env || process.env, options.botFactory);
+  const mediaType = options.document ? 'document' : options.voice ? 'voice' : options.audio ? 'audio'
+    : options.autoDetect ? 'auto' : 'document';
+  const prepared = prepareOperation({ filePath, mediaType, positional: [options.caption || ''], markdown: options.markdown }, client.config);
+  return deliverFile(prepared, client, defaultMediaTools);
 }
 
 function safeFailure(error) {
@@ -459,11 +575,13 @@ Telegram Notifier
 notify-telegram [--target owner|channel] [--preview] [--markdown] "текст"
 notify-telegram [--target owner|channel] --edit <message_id> "новый текст"
 notify-telegram [--target owner|channel] --photo|--file|--video|--voice|--audio <путь> ["подпись"]
+notify-telegram [-d|--document] -f <путь> ["подпись"]
+notify-telegram [-t owner|channel] -g <путь1> <путь2> ... [-c "подпись"]
 notify-telegram --target channel --pin <message_id>
 notify-telegram --bot-identity
 
 Опции: --target, --preview/--dry-run, --markdown, --edit, --pin,
-       --file, --photo, --video, --voice, --audio, --bot-identity, --help
+       --file, --document, --group, --caption, --photo, --video, --voice, --audio, --bot-identity, --help
 `);
 }
 
@@ -471,7 +589,7 @@ export async function runCli(args, dependencies = {}) {
   const output = dependencies.output || console.log;
   const errorOutput = dependencies.errorOutput || console.error;
   const env = dependencies.env || process.env;
-  const botFactory = dependencies.botFactory || (token => new TelegramBot(token));
+  const botFactory = dependencies.botFactory || makeBot;
   try {
     const parsed = parseArgs(args);
     if (parsed.help || args.length === 0) {
@@ -479,7 +597,7 @@ export async function runCli(args, dependencies = {}) {
       return parsed.help ? 0 : 1;
     }
     if (parsed.botIdentity) {
-      const identity = await botFactory(requireToken(env)).getMe();
+      const identity = await botFactory(requireToken(env), botApiConfig(env)).getMe();
       if (!identity?.username) {
         throw new NotifierError('bot_identity_missing', 'Telegram не вернул публичное имя бота.');
       }
@@ -487,13 +605,14 @@ export async function runCli(args, dependencies = {}) {
       return 0;
     }
     const destination = resolveTarget(parsed.target, env);
-    const prepared = prepareOperation(parsed);
+    const prepared = prepareOperation(parsed, botApiConfig(env));
     if (parsed.preview) {
       output(JSON.stringify(previewOperation(destination.target, prepared), null, 2));
       return 0;
     }
     const client = createClient(parsed.target, env, botFactory);
-    const messageIds = await executeOperation(prepared, client, dependencies.mediaTools || defaultMediaTools);
+    const messageIds = await executeOperation(prepared, client, dependencies.mediaTools || defaultMediaTools,
+      bytes => output(`bytes=${bytes}`));
     for (const messageId of messageIds) output(`message_id=${messageId}`);
     return 0;
   } catch (error) {

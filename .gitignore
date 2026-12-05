@@ -4,3 +4,4 @@ node_modules/
 *.log
 sent-messages/
 .idea/
+.local-bot-api/
